@@ -375,6 +375,13 @@ vlanfilter_bridges_csv() {
 	done
 }
 
+netavark_live_cids_csv() {
+	for _ep in $(ifconfig -g epair 2>/dev/null || true); do
+		_desc=$(ifconfig "$_ep" 2>/dev/null | sed -n 's/^[[:space:]]*description: netavark:\([^:]*\):.*/\1/p' | head -n 1)
+		[ -n "$_desc" ] && printf '%s,' "$_desc"
+	done
+}
+
 host_53_listener() {
 	sockstat -46l 2>/dev/null | awk 'NR > 1 && ($6 == "*:53" || $6 == "0.0.0.0:53" || $6 == "[::]:53") && !seen[$2,$3]++ { printf "%s (pid %s) ", $2, $3 }'
 }
@@ -710,11 +717,106 @@ local function append_ipam_flags(cmd, ipam)
 	for _, f in ipairs(ip_flags) do cmd[#cmd + 1] = f end
 end
 
+local function valid_label_key(k)
+	return type(k) == "string" and k ~= "" and k:match("^[%w._/%-]+$") ~= nil
+end
+
+local function valid_label_val(v)
+	return type(v) == "string" and not v:find("[%c]")
+end
+
+local function append_label_flags(cmd, doc)
+	local labels = {}
+	if type(doc.args) == "table" and type(doc.args.podman_labels) == "table" then
+		for k, v in pairs(doc.args.podman_labels) do
+			if valid_label_key(k) and (type(v) == "string" or type(v) == "number" or type(v) == "boolean") then
+				local vs = tostring(v)
+				if valid_label_val(vs) then
+					labels[k] = vs
+				end
+			end
+		end
+	end
+	local xf = doc["x-fjord"]
+	if type(xf) == "table" then
+		local map = {
+			["for"] = "fjord.for",
+			subnet = "fjord.subnet",
+			gateway = "fjord.gateway",
+			subnet6 = "fjord.subnet6",
+			gateway6 = "fjord.gateway6",
+		}
+		for fk, lk in pairs(map) do
+			local fv = xf[fk]
+			if labels[lk] == nil and valid_label_val(fv) and fv ~= "" then
+				labels[lk] = fv
+			end
+		end
+	end
+	local keys = {}
+	for k in pairs(labels) do keys[#keys + 1] = k end
+	table.sort(keys)
+	for _, k in ipairs(keys) do
+		cmd[#cmd + 1] = "--label"
+		cmd[#cmd + 1] = k .. "=" .. labels[k]
+	end
+end
+
+local function parse_ipv4_cidr(cidr)
+	local a, b, c, d, p = tostring(cidr):match("^(%d+)%.(%d+)%.(%d+)%.(%d+)/(%d+)$")
+	if not a then return nil end
+	a, b, c, d, p = tonumber(a), tonumber(b), tonumber(c), tonumber(d), tonumber(p)
+	if a > 255 or b > 255 or c > 255 or d > 255 or p > 32 then return nil end
+	local ip = ((a * 256 + b) * 256 + c) * 256 + d
+	return ip, p
+end
+
+local function cidrs_overlap(c1, c2)
+	local s1, s2 = tostring(c1 or ""), tostring(c2 or "")
+	if s1 == "" or s2 == "" then return false end
+	if s1:find(":", 1, true) or s2:find(":", 1, true) then
+		return s1:lower() == s2:lower()
+	end
+	local ip1, p1 = parse_ipv4_cidr(s1)
+	local ip2, p2 = parse_ipv4_cidr(s2)
+	if not ip1 or not ip2 then return false end
+	local min_p = p1 < p2 and p1 or p2
+	local shift = 2 ^ (32 - min_p)
+	return math.floor(ip1 / shift) == math.floor(ip2 / shift)
+end
+
+local function ipam_subnets(ipam)
+	local out = {}
+	local ranges = (ipam and ipam.ranges) or {}
+	for _, grp in ipairs(ranges) do
+		if type(grp) == "table" then
+			for _, r in ipairs(grp) do
+				if type(r) == "table" and r.subnet and tostring(r.subnet) ~= "" then
+					out[#out + 1] = tostring(r.subnet)
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function find_subnet_conflict(net_name, subs, used_subnets)
+	for _, sub in ipairs(subs) do
+		for _, u in ipairs(used_subnets) do
+			if u.name ~= net_name and cidrs_overlap(sub, u.cidr) then
+				return sub, u.name, u.cidr
+			end
+		end
+	end
+	return nil
+end
+
 local function exec_conflists()
 	local epair_nv = arg[2]
 	local ifaces_csv = arg[3] or ""
 	local vlan_csv = arg[4] or ""
 	local nv_csv = arg[5] or ""
+	local nv_net_dir = arg[6] or ""
 	local ifaces = {}
 	for tok in ifaces_csv:gmatch("[^,]+") do
 		ifaces[tok] = true
@@ -724,8 +826,27 @@ local function exec_conflists()
 		vlan_ifaces[tok] = true
 	end
 	local nv_nets = {}
+	local used_subnets = {}
+	local has_podman_nv = false
 	for tok in nv_csv:gmatch("[^,]+") do
 		nv_nets[tok] = true
+		if tok == "podman" then has_podman_nv = true end
+		if nv_net_dir ~= "" then
+			local jtext = read_file(nv_net_dir .. "/" .. tok .. ".json")
+			if jtext then
+				local jok, jdoc = pcall(json_decode, jtext)
+				if jok and type(jdoc) == "table" and type(jdoc.subnets) == "table" then
+					for _, sn in ipairs(jdoc.subnets) do
+						if type(sn) == "table" and sn.subnet and tostring(sn.subnet) ~= "" then
+							used_subnets[#used_subnets + 1] = { name = tok, cidr = tostring(sn.subnet) }
+						end
+					end
+				end
+			end
+		end
+	end
+	if not has_podman_nv then
+		used_subnets[#used_subnets + 1] = { name = "podman", cidr = "10.88.0.0/16" }
 	end
 	local has_epair_nv = false
 	local ef = io.open(epair_nv, "r")
@@ -734,7 +855,7 @@ local function exec_conflists()
 		has_epair_nv = (os.execute("test -x " .. sh_quote(epair_nv)) == true)
 	end
 
-	for i = 6, #arg do
+	for i = 7, #arg do
 		local path = arg[i]
 		local text, rerr = read_file(path)
 		if not text then
@@ -794,26 +915,38 @@ local function exec_conflists()
 							print("BLOCKER\t" .. bmsg)
 							print("NETPLAN\t" .. name .. "\tcni-bridge\tbridge\tblocked\t" .. bmsg)
 						else
-							local cmd = { "podman", "network", "create" }
-							if not has_dnsname then
-								cmd[#cmd + 1] = "--disable-dns"
+							local subs = ipam_subnets(ipam)
+							local csub, cname, ccidr = find_subnet_conflict(name, subs, used_subnets)
+							if csub then
+								local bmsg = name .. " subnet " .. csub .. " overlaps existing network '" .. cname .. "' (" .. ccidr .. ")"
+								print("BLOCKER\t" .. bmsg)
+								print("NETPLAN\t" .. name .. "\tcni-bridge\tbridge\tblocked\t" .. bmsg)
+							else
+								local cmd = { "podman", "network", "create" }
+								if not has_dnsname then
+									cmd[#cmd + 1] = "--disable-dns"
+								end
+								if main.isGateway == false and main.ipMasq == false then
+									cmd[#cmd + 1] = "--internal"
+								end
+								if main.mtu then
+									cmd[#cmd + 1] = "-o"
+									cmd[#cmd + 1] = "mtu=" .. tostring(main.mtu)
+								end
+								append_ipam_flags(cmd, ipam)
+								append_label_flags(cmd, doc)
+								cmd[#cmd + 1] = name
+								for _, s in ipairs(subs) do
+									used_subnets[#used_subnets + 1] = { name = name, cidr = s }
+								end
+								local q = {}
+								for _, tok in ipairs(cmd) do q[#q + 1] = sh_quote(tok) end
+								local cmd_str = table.concat(q, " ")
+								local plain_str = table.concat(cmd, " ")
+								print("CREATE\t" .. name .. "\tbridge" .. "\t" .. cmd_str)
+								print("INFO\t" .. name .. " (CNI bridge -> netavark bridge): " .. plain_str)
+								print("NETPLAN\t" .. name .. "\tcni-bridge\tbridge\twould_create\t")
 							end
-							if main.isGateway == false and main.ipMasq == false then
-								cmd[#cmd + 1] = "--internal"
-							end
-							if main.mtu then
-								cmd[#cmd + 1] = "-o"
-								cmd[#cmd + 1] = "mtu=" .. tostring(main.mtu)
-							end
-							append_ipam_flags(cmd, ipam)
-							cmd[#cmd + 1] = name
-							local q = {}
-							for _, tok in ipairs(cmd) do q[#q + 1] = sh_quote(tok) end
-							local cmd_str = table.concat(q, " ")
-							local plain_str = table.concat(cmd, " ")
-							print("CREATE\t" .. name .. "\tbridge" .. "\t" .. cmd_str)
-							print("INFO\t" .. name .. " (CNI bridge -> netavark bridge): " .. plain_str)
-							print("NETPLAN\t" .. name .. "\tcni-bridge\tbridge\twould_create\t")
 						end
 					elseif ptype == "epair" then
 						local master = tostring(main.master or main.bridge or "")
@@ -858,6 +991,7 @@ local function exec_conflists()
 							if main.taggedVlans then
 								cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "taggedVlans=" .. tostring(main.taggedVlans)
 							end
+							append_label_flags(cmd, doc)
 							cmd[#cmd + 1] = name
 							local q = {}
 							for _, tok in ipairs(cmd) do q[#q + 1] = sh_quote(tok) end
@@ -865,7 +999,13 @@ local function exec_conflists()
 							print("INFO\t" .. name .. " (CNI epair DHCP -> netavark epair plugin): " .. table.concat(cmd, " "))
 							print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\tepair-dhcp\twould_create\t")
 						elseif itype == "host-local" then
-							if has_vlan then
+							local subs = ipam_subnets(ipam)
+							local csub, cname, ccidr = find_subnet_conflict(name, subs, used_subnets)
+							if csub then
+								local bmsg = name .. " subnet " .. csub .. " overlaps existing network '" .. cname .. "' (" .. ccidr .. ")"
+								print("BLOCKER\t" .. bmsg)
+								print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\tblocked\t" .. bmsg)
+							elseif has_vlan then
 								local cmd = {
 									"podman", "network", "create", "--disable-dns",
 									"-d", "epair", "--interface-name", master
@@ -880,7 +1020,11 @@ local function exec_conflists()
 									cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "taggedVlans=" .. tostring(main.taggedVlans)
 								end
 								append_ipam_flags(cmd, ipam)
+								append_label_flags(cmd, doc)
 								cmd[#cmd + 1] = name
+								for _, s in ipairs(subs) do
+									used_subnets[#used_subnets + 1] = { name = name, cidr = s }
+								end
 								local q = {}
 								for _, tok in ipairs(cmd) do q[#q + 1] = sh_quote(tok) end
 								print("CREATE\t" .. name .. "\tepair-vlan\t" .. table.concat(q, " "))
@@ -896,7 +1040,11 @@ local function exec_conflists()
 									cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "mtu=" .. tostring(main.mtu)
 								end
 								append_ipam_flags(cmd, ipam)
+								append_label_flags(cmd, doc)
 								cmd[#cmd + 1] = name
+								for _, s in ipairs(subs) do
+									used_subnets[#used_subnets + 1] = { name = name, cidr = s }
+								end
 								local q = {}
 								for _, tok in ipairs(cmd) do q[#q + 1] = sh_quote(tok) end
 								print("CREATE\t" .. name .. "\tepair-unmanaged\t" .. table.concat(q, " "))
@@ -1010,7 +1158,7 @@ local function exec_containers()
 	local nv_nets = csv_set(arg[7])
 	local stop_now_path = arg[8] or ""
 	local ps_nets_path = arg[9] or ""
-	local host_net_work = (tonumber(arg[10]) or 1) ~= 0
+	local nv_live_cids = csv_set(arg[10])
 	local autorm_path = arg[11] or ""
 	local ps_nets_by_name = read_ps_nets(ps_nets_path)
 	local text, rerr = read_file(inspect_path)
@@ -1028,6 +1176,8 @@ local function exec_containers()
 
 	for _, c in ipairs(arr) do
 		local name = tostring(c.Name or "")
+		local cid = tostring(c.Id or "")
+		local is_live_nv = (cid ~= "" and nv_live_cids[cid] == true)
 		local is_running = (c.State and c.State.Running == true)
 		local auto_remove = (c.HostConfig and c.HostConfig.AutoRemove == true)
 		local err_str = tostring((c.State and c.State.Error) or "")
@@ -1058,9 +1208,13 @@ local function exec_containers()
 		local action = "keep stopped in place"
 		if auto_remove then
 			if is_running then
-				action = "stop ephemeral (--rm) container"
-				stop_now_lines[#stop_now_lines + 1] = name
-				autorm_lines[#autorm_lines + 1] = name
+				if pmajor < 6 or ((uses_custom_cni or cni_nets["podman"]) and not is_live_nv) then
+					action = "stop ephemeral (--rm) container"
+					stop_now_lines[#stop_now_lines + 1] = name
+					autorm_lines[#autorm_lines + 1] = name
+				else
+					action = "keep running (already on netavark)"
+				end
 			else
 				action = "ignore stopped ephemeral (--rm) container"
 			end
@@ -1072,13 +1226,11 @@ local function exec_containers()
 			end
 		else
 			if is_running then
-				stop_now_lines[#stop_now_lines + 1] = name
-				run_lines[#run_lines + 1] = name
-				if uses_custom_cni or cni_nets["podman"] then
+				if (uses_custom_cni or cni_nets["podman"]) and not is_live_nv then
 					action = "stop pre-upgrade CNI jail -> remake network -> start on netavark"
+					stop_now_lines[#stop_now_lines + 1] = name
+					run_lines[#run_lines + 1] = name
 					p6_work = p6_work + 1
-				elseif host_net_work then
-					action = "restart on netavark after host/pf setup"
 				else
 					action = "keep running (already on netavark)"
 				end
@@ -1741,7 +1893,7 @@ EOF
 		IFACES=$(host_ifaces_csv)
 		VLAN_BRIDGES=$(vlanfilter_bridges_csv)
 		# shellcheck disable=SC2086
-		if ! NET_PLAN=$(run_lua conflists "$EPAIR_NV_BIN" "$IFACES" "$VLAN_BRIDGES" "$NV_NETS_CSV" $CONFLIST_ARGS 2>"$WORK_DIR/lua.err"); then
+		if ! NET_PLAN=$(run_lua conflists "$EPAIR_NV_BIN" "$IFACES" "$VLAN_BRIDGES" "$NV_NETS_CSV" "$NV_NET_DIR" $CONFLIST_ARGS 2>"$WORK_DIR/lua.err"); then
 			_le=$(cat "$WORK_DIR/lua.err" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/[[:space:]]*$//')
 			record_blocker "failed planning CNI networks${_le:+: $_le}"
 			BLOCKERS=$((BLOCKERS + 1))
@@ -1815,7 +1967,8 @@ EOF
 		pman ps -a --format '{{.Names}}	{{.Networks}}' > "$PLAN_PSNETS_FILE" 2>/dev/null || : > "$PLAN_PSNETS_FILE"
 		# shellcheck disable=SC2086
 		pman container inspect $CIDS > "$PLAN_INSPECT_FILE" 2>/dev/null || true
-		if ! CTR_PLAN=$(run_lua containers "$PLAN_INSPECT_FILE" "$PLAN_RUN_FILE" "$PLAN_RECREATE_FILE" "$PMAJOR" "$CNI_NETS_CSV" "$NV_NETS_CSV" "$PLAN_STOP_NOW_FILE" "$PLAN_PSNETS_FILE" "$HOST_NET_WORK" "$WORK_DIR/autorm" 2>"$WORK_DIR/lua.err"); then
+		NV_LIVE_CIDS=$(netavark_live_cids_csv)
+		if ! CTR_PLAN=$(run_lua containers "$PLAN_INSPECT_FILE" "$PLAN_RUN_FILE" "$PLAN_RECREATE_FILE" "$PMAJOR" "$CNI_NETS_CSV" "$NV_NETS_CSV" "$PLAN_STOP_NOW_FILE" "$PLAN_PSNETS_FILE" "$NV_LIVE_CIDS" "$WORK_DIR/autorm" 2>"$WORK_DIR/lua.err"); then
 			_le=$(cat "$WORK_DIR/lua.err" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/[[:space:]]*$//')
 			record_blocker "failed parsing container inspect output${_le:+: $_le}"
 			BLOCKERS=$((BLOCKERS + 1))
@@ -2112,6 +2265,24 @@ apply_host_setup() {
 		[ "$_ah_pf_conf_changed" -eq 1 ] || say "  pf: loaded active netavark anchors from $PF_CONF"
 	fi
 
+	if [ "$_ah_pf_enabled_now" -eq 1 ] || [ "$_ah_pf_reloaded" -eq 1 ]; then
+		if [ -x "$NETAVARK_BIN" ]; then
+			set +e
+			_fr_out=$("$NETAVARK_BIN" firewall-reload 2>&1 >/dev/null)
+			_fr_rc=$?
+			set -e
+			if [ "$_fr_rc" -ne 0 ]; then
+				if [ -n "$(netavark_live_cids_csv)" ]; then
+					record_error "netavark firewall-reload exited $_fr_rc with running netavark containers${_fr_out:+: $_fr_out}"
+					return 2
+				fi
+				record_warn "netavark firewall-reload exited $_fr_rc${_fr_out:+: $_fr_out}"
+			else
+				say "  pf: reloaded active netavark anchors via netavark firewall-reload"
+			fi
+		fi
+	fi
+
 	if [ "$_ah_pf_conf_changed" -eq 1 ] || [ "$_ah_pf_enabled_now" -eq 1 ] || [ "$_ah_pf_reloaded" -eq 1 ] || [ "$_ah_kld_loaded" -eq 0 ]; then
 		json_set_meta changed true
 		json_set_meta pf_changed true
@@ -2326,15 +2497,27 @@ cmd_switch() {
 			rm -f "$_ef"
 		done
 	fi
-	for _ep in $(ifconfig -g epair 2>/dev/null | grep -E '^(vnet|eth[0-9])' || true); do
-		if ifconfig "$_ep" >/dev/null 2>&1; then
-			say "  destroying leftover CNI epair $_ep"
-			ifconfig "$_ep" destroy 2>/dev/null || true
-		fi
-	done
+	if [ "$PMAJOR" -lt 6 ] || [ "$P6_CTR_WORK" -gt 0 ] || [ -n "$CONFLIST_ARGS" ]; then
+		for _ep in $(ifconfig -g epair 2>/dev/null | grep -E '^(vnet|eth[0-9])' || true); do
+			if ifconfig "$_ep" 2>/dev/null | grep -q 'description: netavark:'; then
+				continue
+			fi
+			if ifconfig "$_ep" >/dev/null 2>&1; then
+				say "  destroying leftover CNI epair $_ep"
+				ifconfig "$_ep" destroy 2>/dev/null || true
+			fi
+		done
+	fi
 	ALL_CNI_BRIDGES=$( { ifconfig -l | tr ' ' '\n' | grep '^cni-podman' || true; cat "$TMPD/bridges"; if [ "$PMAJOR" -ge 6 ]; then ifconfig -l | tr ' ' '\n' | grep '^podman[0-9]' || true; fi; } | sort -u )
 	for br in $ALL_CNI_BRIDGES; do
 		if ifconfig "$br" >/dev/null 2>&1; then
+			case "$br" in
+				podman[0-9]*)
+					if [ "$PMAJOR" -ge 6 ] && ifconfig "$br" 2>/dev/null | grep -q 'member:'; then
+						continue
+					fi
+					;;
+			esac
 			say "  destroying CNI/stale bridge $br"
 			ifconfig "$br" destroy 2>/dev/null || true
 		fi
