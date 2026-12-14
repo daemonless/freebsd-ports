@@ -1,7 +1,7 @@
 PORTNAME=	netavark
 DISTVERSIONPREFIX=	v
-DISTVERSION=	2.0.0-166
-DISTVERSIONSUFFIX=	-gb19ecc72
+DISTVERSION=	2.0.0-207
+DISTVERSIONSUFFIX=	-g0d7a3a81
 CATEGORIES=	net
 
 MAINTAINER=	ahze@FreeBSD.org
@@ -13,11 +13,14 @@ LICENSE_FILE=	${WRKSRC}/LICENSE
 
 BUILD_DEPENDS=	go-md2man:textproc/go-md2man \
 		protoc:devel/protobuf
+LIB_DEPENDS=	libpfctl.so:net/libpfctl
 RUN_DEPENDS=	aardvark-dns:dns/aardvark-dns
 
-USES=		cargo
+USES=		cargo llvm:build,noexport
 USE_GITHUB=	yes
 GH_ACCOUNT=	ahze
+
+MAKE_ENV=	LIBCLANG_PATH=${LLVM_PREFIX}/lib
 
 .include "${.CURDIR}/Makefile.crates"
 
