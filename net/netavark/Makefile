@@ -1,7 +1,7 @@
 PORTNAME=	netavark
 DISTVERSIONPREFIX=	v
-DISTVERSION=	2.0.0-215
-DISTVERSIONSUFFIX=	-g60879656
+DISTVERSION=	2.0.0-217
+DISTVERSIONSUFFIX=	-gfcf91dc3
 CATEGORIES=	net
 
 MAINTAINER=	ahze@FreeBSD.org
@@ -19,6 +19,7 @@ RUN_DEPENDS=	aardvark-dns:dns/aardvark-dns
 USES=		cargo llvm:build,noexport
 USE_GITHUB=	yes
 GH_ACCOUNT=	ahze
+USE_RC_SUBR=	netavark_dhcp_proxy
 
 MAKE_ENV=	LIBCLANG_PATH=${LLVM_PREFIX}/lib
 

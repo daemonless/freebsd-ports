@@ -952,10 +952,14 @@ local function exec_conflists()
 						local master = tostring(main.master or main.bridge or "")
 						local ipam = main.ipam or {}
 						local itype = tostring(ipam.type or "host-local")
-						local has_vlan = (main.vlan ~= nil and tostring(main.vlan) ~= "")
-							or (main.taggedVlans ~= nil and tostring(main.taggedVlans) ~= "")
+						local has_pvid = (main.vlan ~= nil and tostring(main.vlan) ~= "")
+						local has_tagged = (main.taggedVlans ~= nil and tostring(main.taggedVlans) ~= "")
+						local has_vlan = has_pvid or has_tagged
 						local cni_from = (itype == "dhcp" and "cni-epair-dhcp") or (has_vlan and "cni-epair-vlan") or "cni-epair"
-						local nv_to = (itype == "dhcp" and "epair-dhcp") or (has_vlan and "epair-vlan") or "epair-unmanaged"
+						local nv_to = (has_tagged and ((itype == "dhcp" and "epair-dhcp") or "epair-vlan"))
+							or (itype == "dhcp" and "bridge-dhcp")
+							or (has_pvid and "bridge-vlan")
+							or "bridge-unmanaged"
 						if master == "" then
 							local bmsg = name .. " (epair) has no master bridge configured"
 							print("BLOCKER\t" .. bmsg)
@@ -964,12 +968,12 @@ local function exec_conflists()
 							local bmsg = name .. " (epair) host bridge '" .. master .. "' does not exist"
 							print("BLOCKER\t" .. bmsg)
 							print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\tblocked\t" .. bmsg)
-						elseif has_vlan and type(main.taggedVlans) == "table" then
+						elseif has_tagged and type(main.taggedVlans) == "table" then
 							local bmsg = name .. " (epair VLAN) taggedVlans must be a string such as \"3,4\", not an array"
 							print("BLOCKER\t" .. bmsg)
 							print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\tblocked\t" .. bmsg)
-						elseif (itype == "dhcp" or (itype == "host-local" and has_vlan)) and not has_epair_nv then
-							local bmsg = name .. " (epair " .. itype .. ") requires " .. epair_nv .. " (cni-epair with netavark mode)"
+						elseif has_tagged and not has_epair_nv then
+							local bmsg = name .. " (epair taggedVlans) requires " .. epair_nv .. " (cni-epair with netavark mode)"
 							print("BLOCKER\t" .. bmsg)
 							print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\tblocked\t" .. bmsg)
 						elseif has_vlan and not vlan_ifaces[master] then
@@ -977,27 +981,36 @@ local function exec_conflists()
 							print("BLOCKER\t" .. bmsg)
 							print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\tblocked\t" .. bmsg)
 						elseif itype == "dhcp" then
-							local cmd = {
-								"podman", "network", "create", "--disable-dns",
-								"-d", "epair", "--ipam-driver", "none",
-								"--interface-name", master
-							}
+							local cmd
+							if has_tagged then
+								cmd = {
+									"podman", "network", "create", "--disable-dns",
+									"-d", "epair", "--ipam-driver", "none",
+									"--interface-name", master
+								}
+							else
+								cmd = {
+									"podman", "network", "create", "--disable-dns",
+									"-d", "bridge", "-o", "mode=unmanaged",
+									"--ipam-driver", "dhcp", "--interface-name", master
+								}
+							end
 							if main.mtu then
 								cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "mtu=" .. tostring(main.mtu)
 							end
-							if main.vlan then
+							if has_pvid then
 								cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "vlan=" .. tostring(main.vlan)
 							end
-							if main.taggedVlans then
+							if has_tagged then
 								cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "taggedVlans=" .. tostring(main.taggedVlans)
 							end
 							append_label_flags(cmd, doc)
 							cmd[#cmd + 1] = name
 							local q = {}
 							for _, tok in ipairs(cmd) do q[#q + 1] = sh_quote(tok) end
-							print("CREATE\t" .. name .. "\tepair-dhcp\t" .. table.concat(q, " "))
-							print("INFO\t" .. name .. " (CNI epair DHCP -> netavark epair plugin): " .. table.concat(cmd, " "))
-							print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\tepair-dhcp\twould_create\t")
+							print("CREATE\t" .. name .. "\t" .. nv_to .. "\t" .. table.concat(q, " "))
+							print("INFO\t" .. name .. " (CNI epair DHCP -> " .. nv_to .. " on " .. master .. "): " .. table.concat(cmd, " "))
+							print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\twould_create\t")
 						elseif itype == "host-local" then
 							local subs = ipam_subnets(ipam)
 							local csub, cname, ccidr = find_subnet_conflict(name, subs, used_subnets)
@@ -1005,7 +1018,7 @@ local function exec_conflists()
 								local bmsg = name .. " subnet " .. csub .. " overlaps existing network '" .. cname .. "' (" .. ccidr .. ")"
 								print("BLOCKER\t" .. bmsg)
 								print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\tblocked\t" .. bmsg)
-							elseif has_vlan then
+							elseif has_tagged then
 								local cmd = {
 									"podman", "network", "create", "--disable-dns",
 									"-d", "epair", "--interface-name", master
@@ -1013,12 +1026,10 @@ local function exec_conflists()
 								if main.mtu then
 									cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "mtu=" .. tostring(main.mtu)
 								end
-								if main.vlan then
+								if has_pvid then
 									cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "vlan=" .. tostring(main.vlan)
 								end
-								if main.taggedVlans then
-									cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "taggedVlans=" .. tostring(main.taggedVlans)
-								end
+								cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "taggedVlans=" .. tostring(main.taggedVlans)
 								append_ipam_flags(cmd, ipam)
 								append_label_flags(cmd, doc)
 								cmd[#cmd + 1] = name
@@ -1027,9 +1038,9 @@ local function exec_conflists()
 								end
 								local q = {}
 								for _, tok in ipairs(cmd) do q[#q + 1] = sh_quote(tok) end
-								print("CREATE\t" .. name .. "\tepair-vlan\t" .. table.concat(q, " "))
-								print("INFO\t" .. name .. " (CNI epair host-local VLAN -> netavark epair plugin on " .. master .. "): " .. table.concat(cmd, " "))
-								print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\tepair-vlan\twould_create\t")
+								print("CREATE\t" .. name .. "\t" .. nv_to .. "\t" .. table.concat(q, " "))
+								print("INFO\t" .. name .. " (CNI epair host-local taggedVlans -> netavark epair plugin on " .. master .. "): " .. table.concat(cmd, " "))
+								print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\twould_create\t")
 							else
 								local cmd = {
 									"podman", "network", "create", "--disable-dns",
@@ -1039,6 +1050,9 @@ local function exec_conflists()
 								if main.mtu then
 									cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "mtu=" .. tostring(main.mtu)
 								end
+								if has_pvid then
+									cmd[#cmd + 1] = "-o"; cmd[#cmd + 1] = "vlan=" .. tostring(main.vlan)
+								end
 								append_ipam_flags(cmd, ipam)
 								append_label_flags(cmd, doc)
 								cmd[#cmd + 1] = name
@@ -1047,9 +1061,9 @@ local function exec_conflists()
 								end
 								local q = {}
 								for _, tok in ipairs(cmd) do q[#q + 1] = sh_quote(tok) end
-								print("CREATE\t" .. name .. "\tepair-unmanaged\t" .. table.concat(q, " "))
-								print("INFO\t" .. name .. " (CNI epair host-local -> unmanaged bridge on " .. master .. "): " .. table.concat(cmd, " "))
-								print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\tepair-unmanaged\twould_create\t")
+								print("CREATE\t" .. name .. "\t" .. nv_to .. "\t" .. table.concat(q, " "))
+								print("INFO\t" .. name .. " (CNI epair host-local -> " .. nv_to .. " on " .. master .. "): " .. table.concat(cmd, " "))
+								print("NETPLAN\t" .. name .. "\t" .. cni_from .. "\t" .. nv_to .. "\twould_create\t")
 							end
 						else
 							local bmsg = name .. " (epair) uses unsupported IPAM driver '" .. itype .. "'"

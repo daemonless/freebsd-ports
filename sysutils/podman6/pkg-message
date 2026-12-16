@@ -1,0 +1,40 @@
+[
+{
+  type: install
+  message: <<EOM
+The FreeBSD port of the Podman container engine is experimental and should be
+used for evaluation and testing purposes only.
+
+$ sudo podman run --rm quay.io/dougrabson/hello
+
+Podman 6 removes the legacy CNI networking backend and uses Netavark and
+aardvark-dns exclusively.
+
+Before starting containers on an existing CNI host, ensure pf is enabled
+with the Netavark anchors in /etc/pf.conf:
+
+  nat-anchor "netavark/*"
+  rdr-anchor "netavark/*"
+  anchor "netavark/*"
+
+Or run `netavark-migrate check` (and `netavark-migrate`) from
+net/netavark to migrate existing CNI networks, containers, and host
+pf/sysctl settings. See netavark-pf(7) for details.
+
+Podman can restart containers after a host is rebooted. To enable this, use:
+
+$ sudo sysrc podman_enable=YES
+
+and start the container with a restart policy (always or unless-stopped):
+
+$ sudo podman run -d --restart=unless-stopped myimage
+
+It is possible to run many Linux container images using FreeBSD's Linux emulation:
+
+$ sudo sysrc linux_enable=YES
+$ sudo service linux start
+$ sudo podman run --rm --os=linux alpine cat /etc/os-release | head -1
+NAME="Alpine Linux"
+EOM
+}
+]
