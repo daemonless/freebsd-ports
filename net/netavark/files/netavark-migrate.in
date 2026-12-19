@@ -195,6 +195,9 @@ cleanup_on_exit() {
 		exit "$_trc"
 	fi
 	[ -n "${JSON_DIR:-}" ] && rm -rf "$JSON_DIR"
+	if [ "${HOST_MUTATED:-0}" -eq 1 ] && [ "$_trc" -ne 0 ] && [ "$_trc" -ne 2 ]; then
+		exit 2
+	fi
 }
 
 record_blocker() {
@@ -221,9 +224,9 @@ require_root() {
 
 pman() {
 	if [ -n "$PODMAN_CONF_OVERRIDE" ]; then
-		CONTAINERS_CONF_OVERRIDE="$PODMAN_CONF_OVERRIDE" podman "$@"
+		CONTAINERS_CONF_OVERRIDE="$PODMAN_CONF_OVERRIDE" podman "$@" 3>&-
 	else
-		podman "$@"
+		podman "$@" 3>&-
 	fi
 }
 
@@ -2254,7 +2257,18 @@ apply_host_setup() {
 		_pfe_rc=$?
 		set -e
 		if [ "$_pfe_rc" -ne 0 ]; then
-			record_error "failed reloading pf after net.pf.filter_local=1: $_pfe_out"
+			# Never leave pf disabled on a remote host if reloading $PF_CONF failed.
+			pfctl -e >/dev/null 2>&1 || true
+			if [ "$_ah_pf_conf_changed" -eq 1 ]; then
+				if [ -f "$STATE_DIR/pf.conf.pre-netavark" ]; then
+					cp -p "$STATE_DIR/pf.conf.pre-netavark" "$PF_CONF" 2>/dev/null || true
+					pfctl -f "$PF_CONF" >/dev/null 2>&1 || true
+				elif [ -f "$BEFORE_FJORD_PF" ]; then
+					cp -p "$BEFORE_FJORD_PF" "$PF_CONF" 2>/dev/null || true
+					pfctl -f "$PF_CONF" >/dev/null 2>&1 || true
+				fi
+			fi
+			record_error "failed reloading pf after net.pf.filter_local=1 (re-enabled previous pf state): $_pfe_out"
 			json_set_meta pf_changed false
 			json_set_meta pf_status failed
 			json_set_meta pf_detail "$_pfe_out"
@@ -2455,12 +2469,29 @@ cmd_switch() {
 	mkdir -p "$STATE_DIR"
 	chmod 700 "$STATE_DIR"
 	mkdir -p "$STATE_DIR/cni-net.d"
-	cp "$TMPD/running" "$STATE_DIR/running-containers.txt"
-	cp "$TMPD/inspect" "$STATE_DIR/containers-inspect.json"
-	if [ -f "$TMPD/recreate" ]; then
-		cp "$TMPD/recreate" "$STATE_DIR/recreate-commands.sh"
-		chmod 700 "$STATE_DIR/recreate-commands.sh"
+	if [ -f "$STATE_DIR/switch.in-progress" ] && [ -s "$STATE_DIR/running-containers.txt" ]; then
+		if [ -s "$TMPD/running" ]; then
+			{ cat "$STATE_DIR/running-containers.txt"; cat "$TMPD/running"; } | awk '!seen[$0]++' > "$STATE_DIR/running-containers.txt.new"
+			mv "$STATE_DIR/running-containers.txt.new" "$STATE_DIR/running-containers.txt"
+		else
+			say "  preserving pre-failure container list in $STATE_DIR/running-containers.txt"
+		fi
+		if [ ! -s "$STATE_DIR/containers-inspect.json" ]; then
+			cp "$TMPD/inspect" "$STATE_DIR/containers-inspect.json"
+		fi
+		if [ ! -s "$STATE_DIR/recreate-commands.sh" ] && [ -f "$TMPD/recreate" ]; then
+			cp "$TMPD/recreate" "$STATE_DIR/recreate-commands.sh"
+			chmod 700 "$STATE_DIR/recreate-commands.sh"
+		fi
+	else
+		cp "$TMPD/running" "$STATE_DIR/running-containers.txt"
+		cp "$TMPD/inspect" "$STATE_DIR/containers-inspect.json"
+		if [ -f "$TMPD/recreate" ]; then
+			cp "$TMPD/recreate" "$STATE_DIR/recreate-commands.sh"
+			chmod 700 "$STATE_DIR/recreate-commands.sh"
+		fi
 	fi
+	: > "$STATE_DIR/switch.in-progress"
 
 	FAILURES=0
 
@@ -2511,18 +2542,21 @@ cmd_switch() {
 			rm -f "$_ef"
 		done
 	fi
+	ALL_CNI_BRIDGES=$( { ifconfig -l | tr ' ' '\n' | grep '^cni-podman' || true; cat "$TMPD/bridges"; if [ "$PMAJOR" -ge 6 ]; then ifconfig -l | tr ' ' '\n' | grep '^podman[0-9]' || true; fi; } | sort -u )
 	if [ "$PMAJOR" -lt 6 ] || [ "$P6_CTR_WORK" -gt 0 ] || [ -n "$CONFLIST_ARGS" ]; then
-		for _ep in $(ifconfig -g epair 2>/dev/null | grep -E '^(vnet|eth[0-9])' || true); do
-			if ifconfig "$_ep" 2>/dev/null | grep -q 'description: netavark:'; then
-				continue
-			fi
-			if ifconfig "$_ep" >/dev/null 2>&1; then
-				say "  destroying leftover CNI epair $_ep"
-				ifconfig "$_ep" destroy 2>/dev/null || true
-			fi
+		for _br in $ALL_CNI_BRIDGES; do
+			ifconfig "$_br" >/dev/null 2>&1 || continue
+			for _ep in $(ifconfig "$_br" 2>/dev/null | awk '$1 == "member:" { print $2 }' | grep -E '^(vnet|eth[0-9]|epair[0-9])' || true); do
+				if ifconfig "$_ep" 2>/dev/null | grep -q 'description: netavark:'; then
+					continue
+				fi
+				if ifconfig "$_ep" >/dev/null 2>&1; then
+					say "  destroying leftover CNI epair $_ep on $_br"
+					ifconfig "$_ep" destroy 2>/dev/null || true
+				fi
+			done
 		done
 	fi
-	ALL_CNI_BRIDGES=$( { ifconfig -l | tr ' ' '\n' | grep '^cni-podman' || true; cat "$TMPD/bridges"; if [ "$PMAJOR" -ge 6 ]; then ifconfig -l | tr ' ' '\n' | grep '^podman[0-9]' || true; fi; } | sort -u )
 	for br in $ALL_CNI_BRIDGES; do
 		if ifconfig "$br" >/dev/null 2>&1; then
 			case "$br" in
@@ -2581,7 +2615,7 @@ EOF
 
 	if service podman_service status >/dev/null 2>&1; then
 		say "  restarting podman_service"
-		if ! service podman_service restart >/dev/null 2>&1; then
+		if ! service podman_service restart >/dev/null 2>&1 3>&-; then
 			record_error "failed restarting podman_service"
 			FAILURES=$((FAILURES + 1))
 		fi
@@ -2595,7 +2629,7 @@ EOF
 		json_set_meta backend_changed true
 	fi
 	if [ "$NEW_BACKEND" != "netavark" ]; then
-		record_error "Podman reports backend '$NEW_BACKEND' instead of 'netavark'"
+		record_error "Podman reports backend '$NEW_BACKEND' instead of 'netavark' (containers are stopped and CNI conflists were moved to $STATE_DIR/cni-net.d; run 'netavark-migrate back' on Podman 5, or restore $STATE_DIR/cni-net.d/* to $CNI_DIR and fix network_backend in containers.conf before retrying)"
 		finish_rc 2
 	fi
 
@@ -2611,7 +2645,7 @@ EOF
 			net_cmd=$(printf '%s' "$row" | cut -f3-)
 			say "  creating network $net_name ($net_kind)"
 			set +e
-			_nc_err=$(eval "$net_cmd" 2>&1 >/dev/null)
+			_nc_err=$(eval "$net_cmd" 3>&- 2>&1 >/dev/null)
 			_nc_rc=$?
 			set -e
 			if [ "$_nc_rc" -ne 0 ]; then
@@ -2642,7 +2676,7 @@ EOF
 			ctr_exists "$cname" || continue
 			say "  starting container $cname"
 			set +e
-			_st_err=$(podman start "$cname" 2>&1 >/dev/null)
+			_st_err=$(podman start "$cname" 3>&- 2>&1 >/dev/null)
 			_st_rc=$?
 			set -e
 			if [ "$_st_rc" -ne 0 ]; then
@@ -2692,6 +2726,7 @@ EOF
 		err "completed with $FAILURES failure(s)"
 		finish_rc 2
 	fi
+	rm -f "$STATE_DIR/switch.in-progress"
 	say "Migration complete."
 	finish_rc 0
 }
@@ -2840,7 +2875,6 @@ cmd_back() {
 	# in $STATE_DIR/netavark-networks.bak with their names unchanged for fjord carry-back.
 	mkdir -p "$STATE_DIR"
 	chmod 700 "$STATE_DIR"
-	rm -rf "$STATE_DIR/netavark-networks.bak"
 	mkdir -p "$STATE_DIR/netavark-networks.bak"
 	KEPT_NV_NETS=""
 	if [ -d "$NV_NET_DIR" ]; then
@@ -2877,7 +2911,7 @@ cmd_back() {
 	fi
 	if service podman_service status >/dev/null 2>&1; then
 		say "  restarting podman_service"
-		if ! service podman_service restart >/dev/null 2>&1; then
+		if ! service podman_service restart >/dev/null 2>&1 3>&-; then
 			record_error "failed restarting podman_service"
 			FAILURES=$((FAILURES + 1))
 		fi
@@ -2966,7 +3000,7 @@ cmd_back() {
 				fi
 				say "  starting container $cname on CNI"
 				set +e
-				_bs_err=$(podman start "$cname" 2>&1 >/dev/null)
+				_bs_err=$(podman start "$cname" 3>&- 2>&1 >/dev/null)
 				_bs_rc=$?
 				set -e
 				if [ "$_bs_rc" -eq 0 ]; then
@@ -3047,6 +3081,10 @@ cmd_back() {
 	if [ "$FAILURES" -gt 0 ]; then
 		err "rollback completed with $FAILURES failure(s)"
 		finish_rc 2
+	fi
+	rm -f "$STATE_DIR/switch.in-progress"
+	if [ "$NO_START" -eq 0 ]; then
+		rm -f "$STATE_DIR/running-containers.txt" "$STATE_DIR/running-containers-back.txt"
 	fi
 	say "Rollback complete."
 	finish_rc 0

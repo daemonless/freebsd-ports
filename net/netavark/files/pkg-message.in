@@ -13,17 +13,17 @@ networks to open and run directly under Podman 6. To check readiness,
 prepare the host side alone (pf anchors, sysctls, loader, dns_bind_port),
 or migrate an existing CNI host, run:
 
-  # /usr/local/sbin/netavark-migrate check
-  # /usr/local/sbin/netavark-migrate host
-  # /usr/local/sbin/netavark-migrate
+  # %%PREFIX%%/sbin/netavark-migrate check
+  # %%PREFIX%%/sbin/netavark-migrate host
+  # %%PREFIX%%/sbin/netavark-migrate
 
 Or opt in manually after configuring pf below by creating
-/usr/local/etc/containers/containers.conf.d/50-netavark.conf:
+%%PREFIX%%/etc/containers/containers.conf.d/50-netavark.conf:
 
   [network]
   network_backend = "netavark"
 
-To switch back to CNI, run `/usr/local/sbin/netavark-migrate back` (or
+To switch back to CNI, run `%%PREFIX%%/sbin/netavark-migrate back` (or
 remove that file and restore your CNI conflists and containers).
 
 netavark keeps its pf rules in anchors under "netavark/". pf must be
@@ -63,7 +63,7 @@ survive "service pf reload" and "service pf restart". After a bare
 "pfctl -F all", reload /etc/pf.conf; if the sub-anchors themselves are
 flushed, restore the rules of running containers with:
 
-  /usr/local/libexec/podman/netavark firewall-reload
+  %%PREFIX%%/libexec/podman/netavark firewall-reload
 
 See netavark-pf(7).
 EOM

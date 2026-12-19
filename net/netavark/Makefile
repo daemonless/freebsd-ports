@@ -1,7 +1,7 @@
 PORTNAME=	netavark
 DISTVERSIONPREFIX=	v
-DISTVERSION=	2.0.0-217
-DISTVERSIONSUFFIX=	-gfcf91dc3
+DISTVERSION=	2.0.0-221
+DISTVERSIONSUFFIX=	-gdc98c311
 CATEGORIES=	net
 
 MAINTAINER=	ahze@FreeBSD.org
@@ -16,10 +16,13 @@ BUILD_DEPENDS=	go-md2man:textproc/go-md2man \
 LIB_DEPENDS=	libpfctl.so:net/libpfctl
 RUN_DEPENDS=	aardvark-dns:dns/aardvark-dns
 
-USES=		cargo llvm:build,noexport
+USES=		cargo cpe llvm:build,noexport
+CPE_VENDOR=	containers
 USE_GITHUB=	yes
 GH_ACCOUNT=	ahze
 USE_RC_SUBR=	netavark_dhcp_proxy
+
+SUB_FILES=	pkg-message
 
 MAKE_ENV=	LIBCLANG_PATH=${LLVM_PREFIX}/lib
 

@@ -19,7 +19,7 @@ LIB_DEPENDS=	libgpgme.so:security/gpgme
 RUN_DEPENDS=	aardvark-dns:dns/aardvark-dns \
 		conmon:sysutils/conmon \
 		container-libs-common>=0:sysutils/containers-common \
-		netavark:net/netavark \
+		${LOCALBASE}/libexec/podman/netavark:net/netavark \
 		ocijail:sysutils/ocijail
 
 USES=		cpe gmake go:no_targets pkgconfig python:build shebangfix
