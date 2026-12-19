@@ -2542,6 +2542,31 @@ cmd_switch() {
 			rm -f "$_ef"
 		done
 	fi
+	# Destroy any CNI epair container ends (eth0..ethN or unbridged epairNb)
+	# that FreeBSD returned to the host VNET when their CNI jails exited
+	# without a /var/run/cni/freebsd-epair state file.
+	_ALL_BR_MEMBERS=" $(for _hb in $(ifconfig -g bridge 2>/dev/null || true); do ifconfig "$_hb" 2>/dev/null | awk '$1 == "member:" { printf "%s ", $2 }'; done)"
+	for _orp in $(ifconfig -g epair 2>/dev/null || true); do
+		case "$_orp" in
+			eth[0-9]*)
+				if ifconfig "$_orp" 2>/dev/null | grep -q 'description: netavark:'; then
+					continue
+				fi
+				say "  destroying orphaned CNI epair $_orp"
+				ifconfig "$_orp" destroy 2>/dev/null || true
+				;;
+			epair[0-9]*b)
+				case "$_ALL_BR_MEMBERS" in
+					*" $_orp "*) continue ;;
+				esac
+				if ifconfig "$_orp" 2>/dev/null | grep -q 'description: netavark:'; then
+					continue
+				fi
+				say "  destroying orphaned CNI epair $_orp"
+				ifconfig "$_orp" destroy 2>/dev/null || true
+				;;
+		esac
+	done
 	ALL_CNI_BRIDGES=$( { ifconfig -l | tr ' ' '\n' | grep '^cni-podman' || true; cat "$TMPD/bridges"; if [ "$PMAJOR" -ge 6 ]; then ifconfig -l | tr ' ' '\n' | grep '^podman[0-9]' || true; fi; } | sort -u )
 	if [ "$PMAJOR" -lt 6 ] || [ "$P6_CTR_WORK" -gt 0 ] || [ -n "$CONFLIST_ARGS" ]; then
 		for _br in $ALL_CNI_BRIDGES; do
